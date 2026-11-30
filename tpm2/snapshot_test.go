@@ -80,6 +80,116 @@ func TestRestoreV7WithManagementFields(t *testing.T) {
 	assertManagementRestored(t, restored)
 }
 
+// buildStateSnapshot returns a snapshot of a TPM with every state region
+// non-empty: extended PCRs, a persisted object, and a defined NV index.
+func buildStateSnapshot(t *testing.T) Snapshot {
+	t.Helper()
+	tpm := New()
+	startup(t, tpm)
+
+	digest := bytes.Repeat([]byte{0xAB}, 32)
+	var auth writer
+	auth.u32(rsPWHandle)
+	auth.u16(0)
+	auth.u8(0)
+	auth.u16(0)
+	var ext writer
+	ext.u32(0) // pcrHandle = PCR 0
+	ext.u32(uint32(len(auth.bytes())))
+	ext.raw(auth.bytes())
+	ext.u32(1)
+	ext.u16(AlgSHA256)
+	ext.raw(digest)
+	if _, rc, _ := parseResp(t, tpm.Execute(buildCmd(TPMSTSessions, CCPCRExtend, ext.bytes()))); rc != RCSuccess {
+		t.Fatalf("PCR_Extend rc = 0x%x", rc)
+	}
+
+	h, _, _ := createPrimary(t, tpm, RHOwner, eccStorageTemplate())
+	const persistent = 0x81000001
+	if rc := evictControl(t, tpm, RHOwner, h, persistent); rc != RCSuccess {
+		t.Fatalf("EvictControl rc = 0x%x", rc)
+	}
+	defineSpace(t, tpm, RHOwner, 0x01c40001, nvOrdinary, NVOwnerWrite|NVOwnerRead, 16, nil)
+	return tpm.Snapshot()
+}
+
+// assertRestoreFailedUnchanged reports whether a Restore of a corrupted
+// snapshot returned an error and left the TPM's state byte-for-byte identical
+// to before the call.
+// cloneSnapshot deep-copies via a JSON round-trip so mutations to the clone
+// do not affect the original.
+func cloneSnapshot(t *testing.T, s Snapshot) Snapshot {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("marshal snapshot for clone: %v", err)
+	}
+	var c Snapshot
+	if err := json.Unmarshal(b, &c); err != nil {
+		t.Fatalf("unmarshal snapshot clone: %v", err)
+	}
+	return c
+}
+
+func assertRestoreFailedUnchanged(t *testing.T, pristine, corrupted *Snapshot) {
+	t.Helper()
+	before := New()
+	if err := before.Restore(*pristine); err != nil {
+		t.Fatalf("restore the pristine snapshot: %v", err)
+	}
+	snapBefore := before.Snapshot()
+
+	if err := before.Restore(*corrupted); err == nil {
+		t.Fatal("Restore of a corrupted snapshot must fail")
+	}
+	snapAfter := before.Snapshot()
+	b1, _ := json.Marshal(snapBefore)
+	b2, _ := json.Marshal(snapAfter)
+	if !bytes.Equal(b1, b2) {
+		t.Fatal("a failed Restore changed the TPM state; the load is not atomic")
+	}
+}
+
+// TestRestoreVersionOutOfRange: a version beyond snapshotMaxVersion is
+// rejected and changes nothing.
+func TestRestoreVersionOutOfRange(t *testing.T) {
+	orig := buildStateSnapshot(t)
+	s := cloneSnapshot(t, orig)
+	s.Version = snapshotMaxVersion + 1
+	assertRestoreFailedUnchanged(t, &orig, &s)
+}
+
+// TestRestoreBadPCRDigest: a truncated PCR digest is rejected and changes
+// nothing.
+func TestRestoreBadPCRDigest(t *testing.T) {
+	orig := buildStateSnapshot(t)
+	s := cloneSnapshot(t, orig)
+	s.PCRBanks[AlgSHA256][0] = s.PCRBanks[AlgSHA256][0][:16] // 16 bytes, want hashSize(AlgSHA256)=32
+	assertRestoreFailedUnchanged(t, &orig, &s)
+}
+
+// TestRestoreCorruptPersistentObject: an unparseable persistent object is
+// rejected and changes nothing.
+func TestRestoreCorruptPersistentObject(t *testing.T) {
+	orig := buildStateSnapshot(t)
+	s := cloneSnapshot(t, orig)
+	for i := range s.PersistentObjects {
+		s.PersistentObjects[i].Public = []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	}
+	assertRestoreFailedUnchanged(t, &orig, &s)
+}
+
+// TestRestoreCorruptNVIndex: an unparseable NV index public area is rejected
+// and changes nothing.
+func TestRestoreCorruptNVIndex(t *testing.T) {
+	orig := buildStateSnapshot(t)
+	s := cloneSnapshot(t, orig)
+	for i := range s.NVIndices {
+		s.NVIndices[i].Public = []byte{0xff}
+	}
+	assertRestoreFailedUnchanged(t, &orig, &s)
+}
+
 func assertManagementRestored(t *testing.T, tpm *TPM) {
 	t.Helper()
 	if len(tpm.pcr.allocated) != 1 || tpm.pcr.allocated[0] != AlgSHA256 {
