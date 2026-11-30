@@ -284,3 +284,156 @@ func TestInitResumeWithoutVolatileBlob(t *testing.T) {
 		t.Fatal("persistent object did not survive permanent-blob restore + startup")
 	}
 }
+
+// buildRichSource drives a TPM until its volatile state is populated on every
+// axis the validator checks: extended PCRs, one open HMAC session, one transient
+// object and one running hash sequence. The blob it captures is a valid blob the
+// per-check corruption cases can start from.
+func buildRichSource(t *testing.T) *TPM {
+	t.Helper()
+	src := New()
+	startup(t, src)
+	digest := bytes.Repeat([]byte{0xAB}, 32)
+	var ext writer
+	ext.u32(0)
+	var pw writer
+	pw.u32(RHPW)
+	pw.u16(0)
+	pw.u8(0)
+	pw.u16(0)
+	ext.u32(uint32(len(pw.bytes())))
+	ext.raw(pw.bytes())
+	ext.u32(1)
+	ext.u16(AlgSHA256)
+	ext.raw(digest)
+	if _, rc, _ := parseResp(t, src.Execute(buildCmd(TPMSTSessions, CCPCRExtend, ext.bytes()))); rc != RCSuccess {
+		t.Fatalf("PCR_Extend rc = 0x%x", rc)
+	}
+	_, _ = startHMACSession(t, src, AlgSHA256)
+	srk, _, _ := createPrimary(t, src, RHOwner, eccStorageTemplate())
+	keyH := createSigningKey(t, src, srk, eccSigningTemplate())
+	if keyH == 0 {
+		t.Fatal("transient key handle is 0")
+	}
+	seqH := hashSeqStart(t, src, AlgSHA256)
+	if seqH < seqHandleBase {
+		t.Fatalf("sequence handle 0x%x is below the sequence range", seqH)
+	}
+	return src
+}
+
+// assertVolatileLoadUnchanged confirms that rejecting a volatile blob leaves the
+// TPM exactly as it was: VolatileBlob() and StateBlob() are byte-for-byte
+// identical before and after, and the "state restored" marker is not set, so a
+// subsequent InitResume would still behave like a cold Init(false). The marker
+// is checked directly (this test lives in package tpm2): LoadVolatileBlob sets
+// stateRestored only as its final step, so a blob that fails validation must
+// leave it clear.
+func assertVolatileLoadUnchanged(t *testing.T, dst *TPM, blob []byte) {
+	t.Helper()
+	vBefore, err := dst.VolatileBlob()
+	if err != nil {
+		t.Fatalf("capture volatile before: %v", err)
+	}
+	pBefore, err := dst.StateBlob()
+	if err != nil {
+		t.Fatalf("capture state before: %v", err)
+	}
+	if err := dst.LoadVolatileBlob(blob); err == nil {
+		t.Fatal("corrupt volatile blob was accepted")
+	}
+	vAfter, err := dst.VolatileBlob()
+	if err != nil {
+		t.Fatalf("capture volatile after: %v", err)
+	}
+	pAfter, err := dst.StateBlob()
+	if err != nil {
+		t.Fatalf("capture state after: %v", err)
+	}
+	if !bytes.Equal(vBefore, vAfter) {
+		t.Error("VolatileBlob changed after a rejected load")
+	}
+	if !bytes.Equal(pBefore, pAfter) {
+		t.Error("StateBlob changed after a rejected load")
+	}
+	if dst.stateRestored {
+		t.Error("stateRestored was set by a rejected load; InitResume would wrongly resume")
+	}
+}
+
+// TestLoadVolatileBlobRejectsBareVersion is the spec's headline case: the
+// minimal blob {"version":1} carries no PCR banks, no context key and no
+// null-seed, so it is rejected instead of leaving a TPM with empty banks that
+// would panic on the guest's next PCR command. The rejection must also leave
+// the TPM untouched and the "state restored" flag clear.
+func TestLoadVolatileBlobRejectsBareVersion(t *testing.T) {
+	assertVolatileLoadUnchanged(t, New(), []byte(`{"version":1}`))
+}
+
+// TestLoadVolatileBlobValidation covers each individual check in
+// validateVolatileBlob: start from a genuine, valid VolatileBlob, corrupt
+// exactly one field, and confirm the load is rejected with the TPM unchanged.
+func TestLoadVolatileBlobValidation(t *testing.T) {
+	src := buildRichSource(t)
+	valid, err := src.VolatileBlob()
+	if err != nil {
+		t.Fatalf("volatile blob: %v", err)
+	}
+
+	corrupt := func(corruptOne func(*volatileBlob)) []byte {
+		t.Helper()
+		var b volatileBlob
+		if err := json.Unmarshal(valid, &b); err != nil {
+			t.Fatalf("decode valid blob: %v", err)
+		}
+		corruptOne(&b)
+		out, err := json.Marshal(&b)
+		if err != nil {
+			t.Fatalf("re-encode corrupted blob: %v", err)
+		}
+		return out
+	}
+
+	cases := []struct {
+		name    string
+		corrupt func(*volatileBlob)
+	}{
+		{"missing SHA1 bank", func(b *volatileBlob) { delete(b.PCRBanks, AlgSHA1) }},
+		{"missing SHA256 bank", func(b *volatileBlob) { delete(b.PCRBanks, AlgSHA256) }},
+		{"wrong PCR digest count", func(b *volatileBlob) { b.PCRBanks[AlgSHA256] = b.PCRBanks[AlgSHA256][:numPCR-1] }},
+		{"wrong PCR digest length", func(b *volatileBlob) { b.PCRBanks[AlgSHA256][0] = b.PCRBanks[AlgSHA256][0][:16] }},
+		{"unsupported PCR bank", func(b *volatileBlob) { b.PCRBanks[AlgSHA384] = [][]byte{bytes.Repeat([]byte{1}, 48)} }},
+		{"contextKey truncated", func(b *volatileBlob) { b.ContextKey = b.ContextKey[:16] }},
+		{"contextKey empty", func(b *volatileBlob) { b.ContextKey = nil }},
+		{"nullSeed truncated", func(b *volatileBlob) { b.NullSeed = b.NullSeed[:4] }},
+		{"nullSeed empty", func(b *volatileBlob) { b.NullSeed = nil }},
+		{"sessionNext below range", func(b *volatileBlob) { b.SessionNext = htHMACSession }},
+		{"nextTrans below range", func(b *volatileBlob) { b.NextTrans = htTransient }},
+		{"seqNext below range", func(b *volatileBlob) { b.SeqNext = seqHandleBase - 1 }},
+		{"session handle out of range", func(b *volatileBlob) { b.Sessions[0].Handle = htPersistent }},
+		{"session handle at counter", func(b *volatileBlob) { b.Sessions[0].Handle = b.SessionNext }},
+		{"duplicate session handle", func(b *volatileBlob) {
+			b.Sessions = append(b.Sessions, b.Sessions[0])
+			b.SessionNext += 1
+		}},
+		{"transient handle out of range", func(b *volatileBlob) { b.Transient[0].Handle = htHMACSession }},
+		{"transient handle at counter", func(b *volatileBlob) { b.Transient[0].Handle = b.NextTrans }},
+		{"duplicate transient handle", func(b *volatileBlob) {
+			b.Transient = append(b.Transient, b.Transient[0])
+			b.NextTrans += 1
+		}},
+		{"sequence handle out of range", func(b *volatileBlob) { b.Sequences[0].Handle = htTransient }},
+		{"sequence handle at counter", func(b *volatileBlob) { b.Sequences[0].Handle = b.SeqNext }},
+		{"duplicate sequence handle", func(b *volatileBlob) {
+			b.Sequences = append(b.Sequences, b.Sequences[0])
+			b.SeqNext += 1
+		}},
+		{"locality out of range", func(b *volatileBlob) { b.Locality = 5 }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertVolatileLoadUnchanged(t, New(), corrupt(tc.corrupt))
+		})
+	}
+}

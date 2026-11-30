@@ -157,12 +157,11 @@ func (t *TPM) VolatileBlob() ([]byte, error) {
 // override whatever the permanent blob left, which is what lets the guest resume
 // mid-measurement.
 //
-// On a malformed or wrong-version blob it returns an error and leaves the TPM's
-// state untouched.
+// The load is atomic: the whole blob is first parsed and validated (validateVolatileBlob
+// — any error here leaves t untouched), then committed under t.mu where no error can
+// occur. On a malformed, wrongly-versioned or internally inconsistent blob it
+// returns an error and leaves the TPM's state exactly as it was.
 func (t *TPM) LoadVolatileBlob(blob []byte) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	var b volatileBlob
 	if err := json.Unmarshal(blob, &b); err != nil {
 		return fmt.Errorf("volatile blob: unmarshal: %w", err)
@@ -170,9 +169,14 @@ func (t *TPM) LoadVolatileBlob(blob []byte) error {
 	if b.Version != volatileBlobVersion {
 		return fmt.Errorf("volatile blob: unsupported version %d (want %d)", b.Version, volatileBlobVersion)
 	}
+	if err := validateVolatileBlob(&b); err != nil {
+		return err
+	}
 
-	// Decode everything into scratch structures first so a failure part-way
-	// cannot leave a half-restored TPM.
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	// Everything was validated; decode into scratch structures and commit.
 
 	banks := make(map[uint16][][]byte, len(b.PCRBanks))
 	for alg, d := range b.PCRBanks {
@@ -282,6 +286,123 @@ func (t *TPM) LoadVolatileBlob(blob []byte) error {
 	t.actTimers = act
 
 	t.stateRestored = true
+	return nil
+}
+
+// validateVolatileBlob checks that a decoded blob is internally consistent
+// before any of it is applied to the TPM. It is the "phase one" of the
+// two-phase LoadVolatileBlob: a failure here leaves the TPM untouched. The blob
+// arrives from a live-migration peer, so a bad field must be rejected rather
+// than trusted — an empty PCR bank would, for example, panic on the guest's
+// next PCR command. Error messages name the offending field but never include
+// the blob's contents, which hold session keys and seeds.
+func validateVolatileBlob(b *volatileBlob) error {
+	// PCR banks: the blob must carry every supported bank, each with exactly
+	// numPCR digests of the right length, and no bank outside the supported set
+	// (a stale or corrupt algorithm id). A blob missing a supported bank — for
+	// example {"version":1} — would leave that bank empty and panic the guest's
+	// next PCR command, so it is rejected rather than backfilled with zeros.
+	for _, alg := range supportedPCRBanks {
+		digests, ok := b.PCRBanks[alg]
+		if !ok {
+			return fmt.Errorf("volatile blob: missing PCR bank 0x%x", alg)
+		}
+		if len(digests) != numPCR {
+			return fmt.Errorf("volatile blob: PCR bank 0x%x has %d digests, want %d", alg, len(digests), numPCR)
+		}
+		for i, d := range digests {
+			if len(d) != hashSize(alg) {
+				return fmt.Errorf("volatile blob: PCR bank 0x%x digest %d is %d bytes, want %d", alg, i, len(d), hashSize(alg))
+			}
+		}
+	}
+	for alg := range b.PCRBanks {
+		supported := false
+		for _, ok := range supportedPCRBanks {
+			if alg == ok {
+				supported = true
+				break
+			}
+		}
+		if !supported {
+			return fmt.Errorf("volatile blob: unsupported PCR bank 0x%x", alg)
+		}
+	}
+
+	// The context-protection key and the null-hierarchy seed are both minted by
+	// randomSeed() (seedSize bytes); a shorter or empty one would break
+	// ContextSave/Load or null-hierarchy auth.
+	if len(b.ContextKey) != seedSize {
+		return fmt.Errorf("volatile blob: contextKey is %d bytes, want %d", len(b.ContextKey), seedSize)
+	}
+	if len(b.NullSeed) != seedSize {
+		return fmt.Errorf("volatile blob: nullSeed is %d bytes, want %d", len(b.NullSeed), seedSize)
+	}
+
+	// Handle counters: each must be at least the value New()/reset() establishes
+	// and within its own range, so the TPM never issues a handle the table
+	// cannot represent.
+	if b.SessionNext < htHMACSession+1 {
+		return fmt.Errorf("volatile blob: sessionNext 0x%x is below the session range start 0x%x", b.SessionNext, htHMACSession+1)
+	}
+	if b.NextTrans < htTransient+1 {
+		return fmt.Errorf("volatile blob: nextTrans 0x%x is below the transient range start 0x%x", b.NextTrans, htTransient+1)
+	}
+	if b.SeqNext < seqHandleBase {
+		return fmt.Errorf("volatile blob: seqNext 0x%x is below the sequence range start 0x%x", b.SeqNext, seqHandleBase)
+	}
+
+	// Sessions: every handle sits in the session range, is below the counter,
+	// and no handle is duplicated.
+	sessionHandles := make(map[uint32]struct{}, len(b.Sessions))
+	for _, s := range b.Sessions {
+		if classifyHandle(s.Handle) != htHMACSession {
+			return fmt.Errorf("volatile blob: session handle 0x%x is outside the session range", s.Handle)
+		}
+		if s.Handle >= b.SessionNext {
+			return fmt.Errorf("volatile blob: session handle 0x%x is at or past sessionNext 0x%x", s.Handle, b.SessionNext)
+		}
+		if _, dup := sessionHandles[s.Handle]; dup {
+			return fmt.Errorf("volatile blob: duplicate session handle 0x%x", s.Handle)
+		}
+		sessionHandles[s.Handle] = struct{}{}
+	}
+
+	// Transient objects: the same invariants, in the transient range.
+	transientHandles := make(map[uint32]struct{}, len(b.Transient))
+	for _, o := range b.Transient {
+		if classifyHandle(o.Handle) != htTransient {
+			return fmt.Errorf("volatile blob: transient handle 0x%x is outside the transient range", o.Handle)
+		}
+		if o.Handle >= b.NextTrans {
+			return fmt.Errorf("volatile blob: transient handle 0x%x is at or past nextTrans 0x%x", o.Handle, b.NextTrans)
+		}
+		if _, dup := transientHandles[o.Handle]; dup {
+			return fmt.Errorf("volatile blob: duplicate transient handle 0x%x", o.Handle)
+		}
+		transientHandles[o.Handle] = struct{}{}
+	}
+
+	// Sequences: in the sequence range, below the counter, unique.
+	seqHandles := make(map[uint32]struct{}, len(b.Sequences))
+	for _, s := range b.Sequences {
+		if classifyHandle(s.Handle) != htTransient || s.Handle < seqHandleBase {
+			return fmt.Errorf("volatile blob: sequence handle 0x%x is outside the sequence range", s.Handle)
+		}
+		if s.Handle >= b.SeqNext {
+			return fmt.Errorf("volatile blob: sequence handle 0x%x is at or past seqNext 0x%x", s.Handle, b.SeqNext)
+		}
+		if _, dup := seqHandles[s.Handle]; dup {
+			return fmt.Errorf("volatile blob: duplicate sequence handle 0x%x", s.Handle)
+		}
+		seqHandles[s.Handle] = struct{}{}
+	}
+
+	// Locality: a single bit for one of the five PC-locality levels 0–4.
+	if b.Locality > 4 {
+		return fmt.Errorf("volatile blob: locality %d is out of range (want 0-4)", b.Locality)
+	}
+
 	return nil
 }
 
