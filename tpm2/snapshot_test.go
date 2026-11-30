@@ -150,12 +150,12 @@ func assertRestoreFailedUnchanged(t *testing.T, pristine, corrupted *Snapshot) {
 	}
 }
 
-// TestRestoreVersionOutOfRange: a version beyond snapshotMaxVersion is
+// TestRestoreVersionOutOfRange: a version beyond SnapshotRestoreMaxVersion is
 // rejected and changes nothing.
 func TestRestoreVersionOutOfRange(t *testing.T) {
 	orig := buildStateSnapshot(t)
 	s := cloneSnapshot(t, orig)
-	s.Version = snapshotMaxVersion + 1
+	s.Version = SnapshotRestoreMaxVersion + 1
 	assertRestoreFailedUnchanged(t, &orig, &s)
 }
 

@@ -22,24 +22,32 @@ import "fmt"
 //	v6: + clock/reset/restart counters.
 //	v7: + persistent-object Qualified Names.
 //
-//	snapshotMaxVersion: the newest Restore accepts. The fields added for the
-//	v8 build (PCR allocation set, audited command set, vendor algorithm set,
-//	physical-presence command set) are optional and independent of the write
-//	version, so a snapshot stamped 7 that carries them (or one an older reader
-//	wrote before that build) both load.
+//	SnapshotRestoreMaxVersion: the newest Restore accepts. The fields added
+//	for the v8 build (PCR allocation set, audited command set, vendor
+//	algorithm set, physical-presence command set) are optional and
+//	independent of the write version, so a snapshot stamped 7 that carries
+//	them (or one an older reader wrote before that build) both load.
 //
 // Exported so a host (e.g. a QEMU vTPM controller) can describe what version a
 // node writes and what range it reads. SnapshotRestoreMinVersion is the oldest
-// version Restore accepts (1, since v1). A release that changes the snapshot
-// format MUST read every version in [SnapshotRestoreMinVersion,
-// SnapshotWriteVersion]: bump the write version, keep the read minimum (or
-// widen it), and add a golden fixture from the previous release.
+// version Restore accepts (1, since v1) and SnapshotRestoreMaxVersion the
+// newest. A release that changes the snapshot format MUST read every version in
+// [SnapshotRestoreMinVersion, SnapshotRestoreMaxVersion]: bump the write
+// version, widen the read maximum, and add a golden fixture from the previous
+// release.
 const SnapshotWriteVersion = 7
 
 // SnapshotRestoreMinVersion is the oldest snapshot version Restore accepts.
 const SnapshotRestoreMinVersion = 1
 
-const snapshotMaxVersion = 8
+// SnapshotRestoreMaxVersion is the newest snapshot version Restore accepts. The
+// fields added for the v8 build (PCR allocation set, audited command set, vendor
+// algorithm set, physical-presence command set) are optional and independent of
+// the write version, so the reader accepts up to v8 even though Snapshot() stamps
+// v7. A release that changes the snapshot format MUST read every version in
+// [SnapshotRestoreMinVersion, SnapshotRestoreMaxVersion]: bump the write version,
+// widen the read maximum, and add a golden fixture from the previous release.
+const SnapshotRestoreMaxVersion = 8
 
 // Snapshot is a serializable copy of a TPM's persistent state. It is the
 // boundary between the command processor and the state package, which persists
@@ -241,7 +249,8 @@ func copyBoolMap(m map[uint32]bool) map[uint32]bool {
 }
 
 // Restore replaces the TPM's persistent state with s. Versions up to
-// snapshotMaxVersion are accepted and migrated forward: a v1 snapshot has no
+// SnapshotRestoreMaxVersion are accepted and migrated forward: a v1 snapshot
+// has no
 // hierarchies, so the freshly minted ones from New are kept. Banks absent from
 // the snapshot are reset to their power-on (all-zero) value so the supported bank
 // set is always complete. The v8-era management fields are optional and do not
@@ -253,8 +262,8 @@ func copyBoolMap(m map[uint32]bool) map[uint32]bool {
 // was); phase two applies the assembled state under t.mu, where no error can
 // occur. A half-loaded TPM is never observable.
 func (t *TPM) Restore(s Snapshot) error {
-	if s.Version < 1 || s.Version > snapshotMaxVersion {
-		return fmt.Errorf("tpm2: unsupported snapshot version %d (want 1..%d)", s.Version, snapshotMaxVersion)
+	if s.Version < 1 || s.Version > SnapshotRestoreMaxVersion {
+		return fmt.Errorf("tpm2: unsupported snapshot version %d (want 1..%d)", s.Version, SnapshotRestoreMaxVersion)
 	}
 
 	// Phase one: parse and validate into fresh values; t is not yet mutated.

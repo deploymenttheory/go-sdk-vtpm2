@@ -10,21 +10,23 @@ import (
 	"math/big"
 )
 
-// Volatile blob format versions. VolatileBlob() stamps VolatileBlobWriteVersion;
-// LoadVolatileBlob accepts any version in
-// [VolatileBlobReadMinVersion, VolatileBlobWriteVersion]. This is the volatile
-// counterpart of the snapshot's SnapshotWriteVersion/SnapshotRestoreMinVersion
-// pair.
+// Volatile blob format versions. VolatileBlob() stamps
+// VolatileBlobWriteVersion; LoadVolatileBlob accepts any version in
+// [VolatileBlobReadMinVersion, VolatileBlobReadMaxVersion]. This is the
+// volatile counterpart of the snapshot's
+// SnapshotWriteVersion/SnapshotRestoreMinVersion/SnapshotRestoreMaxVersion
+// triple.
 //
 // A release that changes the volatile format MUST read every version in the
-// range: bump VolatileBlobWriteVersion, keep VolatileBlobReadMinVersion where it
-// is (or widen it), and add a golden fixture produced by the previous release.
-// Raising the minimum is allowed only in a separate release, recorded in the
-// changelog, once no supported source node writes the dropped version. For the
-// current (v1) format both values are 1.
+// range: bump VolatileBlobWriteVersion, widen VolatileBlobReadMaxVersion, and
+// add a golden fixture produced by the previous release. Raising
+// VolatileBlobReadMinVersion is allowed only in a separate release, recorded
+// in the changelog, once no supported source node writes the dropped version.
+// For the current (v1) format all three values are 1.
 const (
 	VolatileBlobWriteVersion   = 1
 	VolatileBlobReadMinVersion = 1
+	VolatileBlobReadMaxVersion = 1
 )
 
 // volatileBlobVersion aliases the write version for the struct below.
@@ -181,8 +183,8 @@ func (t *TPM) LoadVolatileBlob(blob []byte) error {
 	if err := json.Unmarshal(blob, &b); err != nil {
 		return fmt.Errorf("volatile blob: unmarshal: %w", err)
 	}
-	if b.Version < VolatileBlobReadMinVersion || b.Version > VolatileBlobWriteVersion {
-		return fmt.Errorf("volatile blob: unsupported version %d (want %d..%d)", b.Version, VolatileBlobReadMinVersion, VolatileBlobWriteVersion)
+	if b.Version < VolatileBlobReadMinVersion || b.Version > VolatileBlobReadMaxVersion {
+		return fmt.Errorf("volatile blob: unsupported version %d (want %d..%d)", b.Version, VolatileBlobReadMinVersion, VolatileBlobReadMaxVersion)
 	}
 	if err := validateVolatileBlob(&b); err != nil {
 		return err

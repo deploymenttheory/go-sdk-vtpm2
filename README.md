@@ -140,12 +140,12 @@ that a VM's vTPM state written by agent build **n** can be loaded by build **n+1
 version numbers and rules:
 
 - **Reboot-persistent snapshot** — written at `SnapshotWriteVersion` (7), restored
-  from any version in `[SnapshotRestoreMinVersion, snapshotMaxVersion]` (1–8).
+  from any version in `[SnapshotRestoreMinVersion, SnapshotRestoreMaxVersion]` (1–8).
   An old snapshot is read by a newer build without a data migration.
 - **Volatile blob** (the ephemeral, non-reboot-persistent half — HMAC sessions,
   running hash sequences, transient objects) — written at
   `VolatileBlobWriteVersion` (1), restored from
-  `[VolatileBlobReadMinVersion, VolatileBlobWriteVersion]` (1–1).
+  `[VolatileBlobReadMinVersion, VolatileBlobReadMaxVersion]` (1–1).
 
 **Rule (enforced by tests, not by the blob itself):** a new build **must be able to
 read every blob version the previous build wrote.** Every release that changes the
