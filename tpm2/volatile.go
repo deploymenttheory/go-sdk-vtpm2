@@ -10,10 +10,25 @@ import (
 	"math/big"
 )
 
-// volatileBlobVersion is the format version of the volatile state blob. It is
-// independent of the permanent snapshot version (which lives in snapshot.go).
-// Bump it when the layout of volatileBlob changes.
-const volatileBlobVersion = 1
+// Volatile blob format versions. VolatileBlob() stamps VolatileBlobWriteVersion;
+// LoadVolatileBlob accepts any version in
+// [VolatileBlobReadMinVersion, VolatileBlobWriteVersion]. This is the volatile
+// counterpart of the snapshot's SnapshotWriteVersion/SnapshotRestoreMinVersion
+// pair.
+//
+// A release that changes the volatile format MUST read every version in the
+// range: bump VolatileBlobWriteVersion, keep VolatileBlobReadMinVersion where it
+// is (or widen it), and add a golden fixture produced by the previous release.
+// Raising the minimum is allowed only in a separate release, recorded in the
+// changelog, once no supported source node writes the dropped version. For the
+// current (v1) format both values are 1.
+const (
+	VolatileBlobWriteVersion   = 1
+	VolatileBlobReadMinVersion = 1
+)
+
+// volatileBlobVersion aliases the write version for the struct below.
+const volatileBlobVersion = VolatileBlobWriteVersion
 
 // VolatileBlob captures the part of a TPM's state that lives only in memory and
 // is not part of the permanent snapshot: live sessions, transient objects and
@@ -166,8 +181,8 @@ func (t *TPM) LoadVolatileBlob(blob []byte) error {
 	if err := json.Unmarshal(blob, &b); err != nil {
 		return fmt.Errorf("volatile blob: unmarshal: %w", err)
 	}
-	if b.Version != volatileBlobVersion {
-		return fmt.Errorf("volatile blob: unsupported version %d (want %d)", b.Version, volatileBlobVersion)
+	if b.Version < VolatileBlobReadMinVersion || b.Version > VolatileBlobWriteVersion {
+		return fmt.Errorf("volatile blob: unsupported version %d (want %d..%d)", b.Version, VolatileBlobReadMinVersion, VolatileBlobWriteVersion)
 	}
 	if err := validateVolatileBlob(&b); err != nil {
 		return err

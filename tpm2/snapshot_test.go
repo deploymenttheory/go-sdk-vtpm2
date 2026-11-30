@@ -300,8 +300,8 @@ func TestSnapshotV8PersistsManagement(t *testing.T) {
 	if err := json.Unmarshal(data, &back); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if back.Version != snapshotWriteVersion {
-		t.Fatalf("snapshot version = %d, want %d", back.Version, snapshotWriteVersion)
+	if back.Version != SnapshotWriteVersion {
+		t.Fatalf("snapshot version = %d, want %d", back.Version, SnapshotWriteVersion)
 	}
 
 	restored := New()

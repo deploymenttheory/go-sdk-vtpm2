@@ -13,7 +13,7 @@ import "fmt"
 // or DB row written by a newer agent still loads on an older one. Bump the write
 // version only when the meaning of an existing field changes.
 //
-//	snapshotWriteVersion: what Snapshot() stamps.
+//	SnapshotWriteVersion: what Snapshot() stamps.
 //	v1: PCR banks only.
 //	v2: + authorization hierarchies (seeds, auth, policy, enables).
 //	v3: + dictionary-attack lockout state.
@@ -27,7 +27,17 @@ import "fmt"
 //	physical-presence command set) are optional and independent of the write
 //	version, so a snapshot stamped 7 that carries them (or one an older reader
 //	wrote before that build) both load.
-const snapshotWriteVersion = 7
+//
+// Exported so a host (e.g. a QEMU vTPM controller) can describe what version a
+// node writes and what range it reads. SnapshotRestoreMinVersion is the oldest
+// version Restore accepts (1, since v1). A release that changes the snapshot
+// format MUST read every version in [SnapshotRestoreMinVersion,
+// SnapshotWriteVersion]: bump the write version, keep the read minimum (or
+// widen it), and add a golden fixture from the previous release.
+const SnapshotWriteVersion = 7
+
+// SnapshotRestoreMinVersion is the oldest snapshot version Restore accepts.
+const SnapshotRestoreMinVersion = 1
 
 const snapshotMaxVersion = 8
 
@@ -149,7 +159,7 @@ func (t *TPM) Snapshot() Snapshot {
 		banks[alg] = cp
 	}
 	return Snapshot{
-		Version:          snapshotWriteVersion,
+		Version:          SnapshotWriteVersion,
 		Started:          t.started,
 		PCRUpdateCounter: t.pcr.updateCounter,
 		PCRBanks:         banks,
