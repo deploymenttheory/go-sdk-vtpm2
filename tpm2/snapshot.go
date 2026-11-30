@@ -15,7 +15,9 @@ import "fmt"
 //	v5: + NV indices.
 //	v6: + clock/reset/restart counters.
 //	v7: + persistent-object Qualified Names.
-const snapshotVersion = 7
+//	v8: + PCR allocation set, audited command set, vendor algorithm set and
+//	      physical-presence command set (persistent management state).
+const snapshotVersion = 8
 
 // Snapshot is a serializable copy of a TPM's persistent state. It is the
 // boundary between the command processor and the state package, which persists
@@ -37,6 +39,17 @@ type Snapshot struct {
 	NVIndices []NVIndexSnap `json:"nvIndices,omitempty"`
 	// Clock is the persisted clock/reset/restart state, nil before v6.
 	Clock *ClockSnap `json:"clock,omitempty"`
+	// PCRAllocated is the TPM2_PCR_Allocate bank set, nil before v8 (nil ⇒ the
+	// default supportedPCRBanks).
+	PCRAllocated []uint16 `json:"pcrAllocated,omitempty"`
+	// AuditCommands is the audited command-code set, nil before v8.
+	AuditCommands []uint32 `json:"auditCommands,omitempty"`
+	// AlgorithmSet is the vendor algorithm set (TPM2_SetAlgorithmSet), 0 before
+	// v8 or if never set.
+	AlgorithmSet uint32 `json:"algorithmSet,omitempty"`
+	// PPRequired is the set of commands requiring physical presence
+	// (TPM2_PP_Commands), nil before v8.
+	PPRequired map[uint32]bool `json:"ppRequired,omitempty"`
 }
 
 // ClockSnap is the serialized clock state.
@@ -150,6 +163,10 @@ func (t *TPM) Snapshot() Snapshot {
 			RestartCount: t.clock.restartCount,
 			Safe:         t.clock.safe,
 		},
+		PCRAllocated:  append([]uint16(nil), t.pcr.allocated...),
+		AuditCommands: append([]uint32(nil), t.audit.commands...),
+		AlgorithmSet:  t.algorithmSet,
+		PPRequired:    copyBoolMap(t.ppRequired),
 	}
 }
 
@@ -184,6 +201,19 @@ func snapPersistentObjects(ot *objectTable) []ObjectSnap {
 		o.public.marshal(&pub)
 		o.sensitive.marshal(&sens)
 		out = append(out, ObjectSnap{Handle: h, Public: pub.bytes(), Sensitive: sens.bytes(), QualifiedName: o.qualifiedName})
+	}
+	return out
+}
+
+// copyBoolMap deep-copies a map, or returns nil for an empty map (so the
+// omitempty JSON tag drops it, matching a fresh TPM's nil state).
+func copyBoolMap(m map[uint32]bool) map[uint32]bool {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[uint32]bool, len(m))
+	for k, v := range m {
+		out[k] = v
 	}
 	return out
 }
@@ -282,5 +312,13 @@ func (t *TPM) Restore(s Snapshot) error {
 		t.clock.restartCount = c.RestartCount
 		t.clock.safe = c.Safe
 	}
+
+	// v8+: restore the persistent management state. A v7 snapshot leaves these at
+	// the New() defaults (nil allocation set, empty audited set, 0 algorithm
+	// set, nil PP set).
+	t.pcr.allocated = append([]uint16(nil), s.PCRAllocated...)
+	t.audit.commands = append([]uint32(nil), s.AuditCommands...)
+	t.algorithmSet = s.AlgorithmSet
+	t.ppRequired = copyBoolMap(s.PPRequired)
 	return nil
 }
