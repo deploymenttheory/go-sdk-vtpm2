@@ -71,8 +71,8 @@ func TestQualifiedNameSurvivesReboot(t *testing.T) {
 	_, wantQN := readPublicNameQN(t, tpm, persistent)
 
 	snap := tpm.Snapshot()
-	if snap.Version != snapshotVersion {
-		t.Fatalf("snapshot version = %d, want %d", snap.Version, snapshotVersion)
+	if snap.Version != snapshotWriteVersion {
+		t.Fatalf("snapshot version = %d, want %d", snap.Version, snapshotWriteVersion)
 	}
 	fresh := New()
 	if err := fresh.Restore(snap); err != nil {

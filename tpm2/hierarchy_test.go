@@ -189,8 +189,8 @@ func TestSnapshotV2RoundTrip(t *testing.T) {
 	ownerSeed := append([]byte(nil), tpm.h.owner.seed...)
 
 	snap := tpm.Snapshot()
-	if snap.Version != snapshotVersion {
-		t.Fatalf("snapshot version = %d, want %d", snap.Version, snapshotVersion)
+	if snap.Version != snapshotWriteVersion {
+		t.Fatalf("snapshot version = %d, want %d", snap.Version, snapshotWriteVersion)
 	}
 
 	// Through JSON, the way the state package persists it.

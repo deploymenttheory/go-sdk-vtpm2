@@ -5,9 +5,15 @@ package tpm2
 
 import "fmt"
 
-// snapshotVersion is the on-the-wire version of a Snapshot. Bump it whenever the
-// serialized shape changes so a loader can reject or migrate older state.
+// The on-the-wire version of a Snapshot, split into the version a Snapshot()
+// writes and the highest version Restore accepts.
 //
+// Additive optional fields do not bump the write version: JSON leaves them
+// out (omitempty) and an older reader ignores the unknown keys, so a state file
+// or DB row written by a newer agent still loads on an older one. Bump the write
+// version only when the meaning of an existing field changes.
+//
+//	snapshotWriteVersion: what Snapshot() stamps.
 //	v1: PCR banks only.
 //	v2: + authorization hierarchies (seeds, auth, policy, enables).
 //	v3: + dictionary-attack lockout state.
@@ -15,9 +21,15 @@ import "fmt"
 //	v5: + NV indices.
 //	v6: + clock/reset/restart counters.
 //	v7: + persistent-object Qualified Names.
-//	v8: + PCR allocation set, audited command set, vendor algorithm set and
-//	      physical-presence command set (persistent management state).
-const snapshotVersion = 8
+//
+//	snapshotMaxVersion: the newest Restore accepts. The fields added for the
+//	v8 build (PCR allocation set, audited command set, vendor algorithm set,
+//	physical-presence command set) are optional and independent of the write
+//	version, so a snapshot stamped 7 that carries them (or one an older reader
+//	wrote before that build) both load.
+const snapshotWriteVersion = 7
+
+const snapshotMaxVersion = 8
 
 // Snapshot is a serializable copy of a TPM's persistent state. It is the
 // boundary between the command processor and the state package, which persists
@@ -137,7 +149,7 @@ func (t *TPM) Snapshot() Snapshot {
 		banks[alg] = cp
 	}
 	return Snapshot{
-		Version:          snapshotVersion,
+		Version:          snapshotWriteVersion,
 		Started:          t.started,
 		PCRUpdateCounter: t.pcr.updateCounter,
 		PCRBanks:         banks,
@@ -218,14 +230,16 @@ func copyBoolMap(m map[uint32]bool) map[uint32]bool {
 	return out
 }
 
-// Restore replaces the TPM's persistent state with s. Versions up to the current
-// snapshotVersion are accepted and migrated forward: a v1 snapshot has no
+// Restore replaces the TPM's persistent state with s. Versions up to
+// snapshotMaxVersion are accepted and migrated forward: a v1 snapshot has no
 // hierarchies, so the freshly minted ones from New are kept. Banks absent from
 // the snapshot are reset to their power-on (all-zero) value so the supported bank
-// set is always complete.
+// set is always complete. The v8-era management fields are optional and do not
+// depend on the stamped version: a snapshot stamped 7 may carry them, and one
+// without them leaves the New() defaults in place.
 func (t *TPM) Restore(s Snapshot) error {
-	if s.Version < 1 || s.Version > snapshotVersion {
-		return fmt.Errorf("tpm2: unsupported snapshot version %d (want 1..%d)", s.Version, snapshotVersion)
+	if s.Version < 1 || s.Version > snapshotMaxVersion {
+		return fmt.Errorf("tpm2: unsupported snapshot version %d (want 1..%d)", s.Version, snapshotMaxVersion)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -313,9 +327,10 @@ func (t *TPM) Restore(s Snapshot) error {
 		t.clock.safe = c.Safe
 	}
 
-	// v8+: restore the persistent management state. A v7 snapshot leaves these at
-	// the New() defaults (nil allocation set, empty audited set, 0 algorithm
-	// set, nil PP set).
+	// Restore the persistent management state (PCR allocation, audited command
+	// set, vendor algorithm set, physical-presence set). These are optional and
+	// independent of the stamped version: a snapshot without them (v1.0.2 and
+	// earlier, or v7 without the fields) leaves the New() defaults.
 	t.pcr.allocated = append([]uint16(nil), s.PCRAllocated...)
 	t.audit.commands = append([]uint32(nil), s.AuditCommands...)
 	t.algorithmSet = s.AlgorithmSet
