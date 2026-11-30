@@ -139,6 +139,31 @@ versioned and migrates forward; it currently carries PCR banks, the authorizatio
 hierarchies and their primary seeds, dictionary-attack lockout state, persistent
 objects (EK/SRK), NV indices, and the clock.
 
+### Format versioning & forward migration
+
+The on-disk blob is versioned, and the reader is deliberately forward-looking so
+that a VM's vTPM state written by agent build **n** can be loaded by build **n+1**
+(a live-migration / rolling-upgrade requirement). The two formats have distinct
+version numbers and rules:
+
+- **Reboot-persistent snapshot** — written at `SnapshotWriteVersion` (7), restored
+  from any version in `[SnapshotRestoreMinVersion, SnapshotRestoreMaxVersion]` (1–8).
+  An old snapshot is read by a newer build without a data migration.
+- **Volatile blob** (the ephemeral, non-reboot-persistent half — HMAC sessions,
+  running hash sequences, transient objects) — written at
+  `VolatileBlobWriteVersion` (1), restored from
+  `[VolatileBlobReadMinVersion, VolatileBlobReadMaxVersion]` (1–1).
+
+**Rule (enforced by tests, not by the blob itself):** a new build **must be able to
+read every blob version the previous build wrote.** Every release that changes the
+blob format must add a fixture (see `tpm2/testdata/`) produced by the *previous*
+version's code and a test asserting the current code loads it and continues working
+without a `TPM2_Startup`. The golden fixtures are the regression net for n→n+1.
+
+These exported version constants are what a host-side migration gate compares:
+the *ranges* (what a build writes, what it can read), not the opaque build string.
+Two builds with identical ranges can migrate; a mismatch fails closed.
+
 ## Correctness
 
 The implementation is reconciled against the vendored spec

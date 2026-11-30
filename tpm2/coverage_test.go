@@ -150,3 +150,30 @@ func TestInitClearsVolatile(t *testing.T) {
 	}
 	tpm.Init(true) // a clear: also resets PCRs
 }
+
+// TestInitDiscardsRestoredState confirms a normal power-on after a restored
+// volatile blob behaves like a fresh start: Init clears the restore flag, so a
+// later InitResume must not treat the TPM as still holding migrated state.
+func TestInitDiscardsRestoredState(t *testing.T) {
+	src := New()
+	startup(t, src)
+	srk, _, _ := createPrimary(t, src, RHOwner, eccStorageTemplate())
+	createSealed(t, src, srk, []byte("x"))
+	vb, err := src.VolatileBlob()
+	if err != nil {
+		t.Fatalf("volatile blob: %v", err)
+	}
+
+	dst := New()
+	if err := dst.LoadVolatileBlob(vb); err != nil {
+		t.Fatalf("load volatile blob: %v", err)
+	}
+	if !dst.stateRestored {
+		t.Fatal("LoadVolatileBlob did not mark the state as restored")
+	}
+	// A plain power-on (not the migration-target path) must discard it.
+	dst.Init(false)
+	if dst.stateRestored {
+		t.Fatal("Init did not clear the restored-state flag")
+	}
+}
