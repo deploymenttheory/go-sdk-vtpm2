@@ -5,9 +5,15 @@ package tpm2
 
 import "fmt"
 
-// snapshotVersion is the on-the-wire version of a Snapshot. Bump it whenever the
-// serialized shape changes so a loader can reject or migrate older state.
+// The on-the-wire version of a Snapshot, split into the version a Snapshot()
+// writes and the highest version Restore accepts.
 //
+// Additive optional fields do not bump the write version: JSON leaves them
+// out (omitempty) and an older reader ignores the unknown keys, so a state file
+// or DB row written by a newer agent still loads on an older one. Bump the write
+// version only when the meaning of an existing field changes.
+//
+//	SnapshotWriteVersion: what Snapshot() stamps.
 //	v1: PCR banks only.
 //	v2: + authorization hierarchies (seeds, auth, policy, enables).
 //	v3: + dictionary-attack lockout state.
@@ -15,7 +21,33 @@ import "fmt"
 //	v5: + NV indices.
 //	v6: + clock/reset/restart counters.
 //	v7: + persistent-object Qualified Names.
-const snapshotVersion = 7
+//
+//	SnapshotRestoreMaxVersion: the newest Restore accepts. The fields added
+//	for the v8 build (PCR allocation set, audited command set, vendor
+//	algorithm set, physical-presence command set) are optional and
+//	independent of the write version, so a snapshot stamped 7 that carries
+//	them (or one an older reader wrote before that build) both load.
+//
+// Exported so a host (e.g. a QEMU vTPM controller) can describe what version a
+// node writes and what range it reads. SnapshotRestoreMinVersion is the oldest
+// version Restore accepts (1, since v1) and SnapshotRestoreMaxVersion the
+// newest. A release that changes the snapshot format MUST read every version in
+// [SnapshotRestoreMinVersion, SnapshotRestoreMaxVersion]: bump the write
+// version, widen the read maximum, and add a golden fixture from the previous
+// release.
+const SnapshotWriteVersion = 7
+
+// SnapshotRestoreMinVersion is the oldest snapshot version Restore accepts.
+const SnapshotRestoreMinVersion = 1
+
+// SnapshotRestoreMaxVersion is the newest snapshot version Restore accepts. The
+// fields added for the v8 build (PCR allocation set, audited command set, vendor
+// algorithm set, physical-presence command set) are optional and independent of
+// the write version, so the reader accepts up to v8 even though Snapshot() stamps
+// v7. A release that changes the snapshot format MUST read every version in
+// [SnapshotRestoreMinVersion, SnapshotRestoreMaxVersion]: bump the write version,
+// widen the read maximum, and add a golden fixture from the previous release.
+const SnapshotRestoreMaxVersion = 8
 
 // Snapshot is a serializable copy of a TPM's persistent state. It is the
 // boundary between the command processor and the state package, which persists
@@ -37,6 +69,17 @@ type Snapshot struct {
 	NVIndices []NVIndexSnap `json:"nvIndices,omitempty"`
 	// Clock is the persisted clock/reset/restart state, nil before v6.
 	Clock *ClockSnap `json:"clock,omitempty"`
+	// PCRAllocated is the TPM2_PCR_Allocate bank set, nil before v8 (nil ⇒ the
+	// default supportedPCRBanks).
+	PCRAllocated []uint16 `json:"pcrAllocated,omitempty"`
+	// AuditCommands is the audited command-code set, nil before v8.
+	AuditCommands []uint32 `json:"auditCommands,omitempty"`
+	// AlgorithmSet is the vendor algorithm set (TPM2_SetAlgorithmSet), 0 before
+	// v8 or if never set.
+	AlgorithmSet uint32 `json:"algorithmSet,omitempty"`
+	// PPRequired is the set of commands requiring physical presence
+	// (TPM2_PP_Commands), nil before v8.
+	PPRequired map[uint32]bool `json:"ppRequired,omitempty"`
 }
 
 // ClockSnap is the serialized clock state.
@@ -124,7 +167,7 @@ func (t *TPM) Snapshot() Snapshot {
 		banks[alg] = cp
 	}
 	return Snapshot{
-		Version:          snapshotVersion,
+		Version:          SnapshotWriteVersion,
 		Started:          t.started,
 		PCRUpdateCounter: t.pcr.updateCounter,
 		PCRBanks:         banks,
@@ -150,6 +193,10 @@ func (t *TPM) Snapshot() Snapshot {
 			RestartCount: t.clock.restartCount,
 			Safe:         t.clock.safe,
 		},
+		PCRAllocated:  append([]uint16(nil), t.pcr.allocated...),
+		AuditCommands: append([]uint32(nil), t.audit.commands...),
+		AlgorithmSet:  t.algorithmSet,
+		PPRequired:    copyBoolMap(t.ppRequired),
 	}
 }
 
@@ -188,57 +235,77 @@ func snapPersistentObjects(ot *objectTable) []ObjectSnap {
 	return out
 }
 
-// Restore replaces the TPM's persistent state with s. Versions up to the current
-// snapshotVersion are accepted and migrated forward: a v1 snapshot has no
+// copyBoolMap deep-copies a map, or returns nil for an empty map (so the
+// omitempty JSON tag drops it, matching a fresh TPM's nil state).
+func copyBoolMap(m map[uint32]bool) map[uint32]bool {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[uint32]bool, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// Restore replaces the TPM's persistent state with s. Versions up to
+// SnapshotRestoreMaxVersion are accepted and migrated forward: a v1 snapshot
+// has no
 // hierarchies, so the freshly minted ones from New are kept. Banks absent from
 // the snapshot are reset to their power-on (all-zero) value so the supported bank
-// set is always complete.
+// set is always complete. The v8-era management fields are optional and do not
+// depend on the stamped version: a snapshot stamped 7 may carry them, and one
+// without them leaves the New() defaults in place.
+//
+// The load is atomic: phase one parses and validates the whole snapshot into
+// fresh values without touching t (any error here leaves the TPM exactly as it
+// was); phase two applies the assembled state under t.mu, where no error can
+// occur. A half-loaded TPM is never observable.
 func (t *TPM) Restore(s Snapshot) error {
-	if s.Version < 1 || s.Version > snapshotVersion {
-		return fmt.Errorf("tpm2: unsupported snapshot version %d (want 1..%d)", s.Version, snapshotVersion)
+	if s.Version < 1 || s.Version > SnapshotRestoreMaxVersion {
+		return fmt.Errorf("tpm2: unsupported snapshot version %d (want 1..%d)", s.Version, SnapshotRestoreMaxVersion)
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
 
-	t.pcr.reset()
-	t.started = s.Started
-	t.pcr.updateCounter = s.PCRUpdateCounter
+	// Phase one: parse and validate into fresh values; t is not yet mutated.
+	//
+	// PCR banks: zero banks for the full supported set (the power-on value),
+	// then overlay the snapshot's digests.
+	banks := make(map[uint16][][]byte, len(supportedPCRBanks))
+	for _, alg := range supportedPCRBanks {
+		bank := make([][]byte, numPCR)
+		for i := range bank {
+			bank[i] = make([]byte, hashSize(alg))
+		}
+		banks[alg] = bank
+	}
 	for _, alg := range supportedPCRBanks {
 		src, ok := s.PCRBanks[alg]
 		if !ok {
-			continue // leave the reset (zero) bank in place
+			continue // keep the reset (zero) bank in place
 		}
 		size := hashSize(alg)
 		for i := 0; i < numPCR && i < len(src); i++ {
 			if len(src[i]) != size {
 				return fmt.Errorf("tpm2: snapshot PCR[%d] bank 0x%x has %d-byte digest, want %d", i, alg, len(src[i]), size)
 			}
-			t.pcr.banks[alg][i] = append([]byte(nil), src[i]...)
+			banks[alg][i] = append([]byte(nil), src[i]...)
 		}
 	}
 
-	// v2+: restore the persisted hierarchies; a v1 snapshot keeps New's fresh set.
+	// Hierarchies and DA lockout: a v1 snapshot keeps New's fresh set.
+	var hier *HierarchiesSnap
 	if hs := s.Hierarchies; hs != nil {
-		null := t.h.null // preserve the volatile null seed minted by New
-		t.h.owner = hs.Owner.restore()
-		t.h.endorsement = hs.Endorsement.restore()
-		t.h.platform = hs.Platform.restore()
-		t.h.lockout = hs.Lockout.restore()
-		t.h.null = null
-		t.h.phEnableNV = hs.PHEnableNV
-		t.h.disableClear = hs.DisableClear
+		hier = hs
 	}
 
-	// v3+: restore the DA lockout state; earlier snapshots keep New's defaults.
+	// DA lockout: earlier snapshots keep New's defaults.
+	var da *DASnap
 	if d := s.DA; d != nil {
-		t.da.failedTries = d.FailedTries
-		t.da.maxTries = d.MaxTries
-		t.da.recoveryTime = d.RecoveryTime
-		t.da.lockoutRecovery = d.LockoutRecovery
+		da = d
 	}
 
-	// v4+: restore persistent objects (EK/SRK).
-	t.objects.persistent = make(map[uint32]*object)
+	// v4+: persistent objects (EK/SRK).
+	objects := make(map[uint32]*object, len(s.PersistentObjects))
 	for _, os := range s.PersistentObjects {
 		var o object
 		pr := newReader(os.Public)
@@ -255,11 +322,11 @@ func (t *TPM) Restore(s Snapshot) error {
 		} else {
 			o.qualifiedName = append([]byte(nil), o.name...)
 		}
-		t.objects.persistent[os.Handle] = &o
+		objects[os.Handle] = &o
 	}
 
-	// v5+: restore NV indices.
-	t.nv.indices = make(map[uint32]*nvIndex)
+	// v5+: NV indices.
+	nv := make(map[uint32]*nvIndex, len(s.NVIndices))
 	for _, ns := range s.NVIndices {
 		var idx nvIndex
 		pr := newReader(ns.Public)
@@ -272,15 +339,57 @@ func (t *TPM) Restore(s Snapshot) error {
 		idx.readLocked = ns.ReadLocked
 		idx.writeLocked = ns.WriteLocked
 		idx.name = idx.public.name()
-		t.nv.indices[idx.public.Index] = &idx
+		nv[idx.public.Index] = &idx
 	}
 
-	// v6+: restore the clock state.
+	// v6+: clock.
+	var clock *ClockSnap
 	if c := s.Clock; c != nil {
-		t.clock.clock = c.Clock
-		t.clock.resetCount = c.ResetCount
-		t.clock.restartCount = c.RestartCount
-		t.clock.safe = c.Safe
+		clock = c
 	}
+
+	// Phase two: apply the validated state under t.mu. No error can occur
+	// here; the assembled values are assigned wholesale.
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.pcr.banks = banks
+	t.pcr.allocated = append([]uint16(nil), s.PCRAllocated...)
+	t.pcr.updateCounter = s.PCRUpdateCounter
+	t.started = s.Started
+
+	if hier != nil {
+		null := t.h.null // preserve the volatile null seed minted by New
+		t.h.owner = hier.Owner.restore()
+		t.h.endorsement = hier.Endorsement.restore()
+		t.h.platform = hier.Platform.restore()
+		t.h.lockout = hier.Lockout.restore()
+		t.h.null = null
+		t.h.phEnableNV = hier.PHEnableNV
+		t.h.disableClear = hier.DisableClear
+	}
+
+	if da != nil {
+		t.da.failedTries = da.FailedTries
+		t.da.maxTries = da.MaxTries
+		t.da.recoveryTime = da.RecoveryTime
+		t.da.lockoutRecovery = da.LockoutRecovery
+	}
+
+	t.objects.persistent = objects
+	t.nv.indices = nv
+
+	if clock != nil {
+		t.clock.clock = clock.Clock
+		t.clock.resetCount = clock.ResetCount
+		t.clock.restartCount = clock.RestartCount
+		t.clock.safe = clock.Safe
+	}
+
+	// The optional management fields: a snapshot without them leaves the New()
+	// defaults in place.
+	t.audit.commands = append([]uint32(nil), s.AuditCommands...)
+	t.algorithmSet = s.AlgorithmSet
+	t.ppRequired = copyBoolMap(s.PPRequired)
 	return nil
 }

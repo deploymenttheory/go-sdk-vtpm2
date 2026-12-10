@@ -57,6 +57,11 @@ type TPM struct {
 	contextSeq uint64
 	started    bool // TPM2_Startup has completed
 	failed     bool // entered failure mode; only diagnostic commands answer
+	// stateRestored is set by LoadVolatileBlob: it tells InitResume that a volatile
+	// blob has just been restored, so the (re)initialization at migration-target
+	// startup must clear nothing. InitResume clears it and otherwise resets exactly
+	// what Init(false) would.
+	stateRestored bool
 }
 
 // New returns a powered-on but not-yet-started TPM (TPM2_Startup is still
@@ -381,6 +386,7 @@ func (t *TPM) Init(deleteVolatile bool) {
 	defer t.mu.Unlock()
 	t.started = false
 	t.failed = false
+	t.stateRestored = false        // a power-on discards any previously restored volatile state
 	t.h.reset()                    // regenerate the volatile null-hierarchy seed, restore enables
 	t.sessions = newSessionTable() // sessions are volatile: dropped on reset
 	t.objects.resetTransient()     // transient objects are volatile; persistent ones remain
@@ -393,6 +399,35 @@ func (t *TPM) Init(deleteVolatile bool) {
 	}
 	if deleteVolatile {
 		t.pcr.reset()
+	}
+}
+
+// InitResume is the (re)initialization a hypervisor triggers at the startup of a
+// live-migration target, after the permanent and volatile state blobs have been
+// loaded. If LoadVolatileBlob has just restored a state (stateRestored set), it
+// clears that flag and resets nothing: started, sessions, transient objects,
+// sequences, the null seed and the PCR banks all keep their migrated values, so
+// the guest resumes exactly where it stopped without sending TPM2_Startup. If no
+// volatile blob was loaded it behaves exactly like Init(false), clearing volatile
+// state as a normal power-on would.
+func (t *TPM) InitResume() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stateRestored {
+		t.stateRestored = false
+		return
+	}
+	t.started = false
+	t.failed = false
+	t.h.reset()
+	t.sessions = newSessionTable()
+	t.objects.resetTransient()
+	t.sequences.reset()
+	t.contextKey = randomSeed()
+	t.exclusiveAudit = 0
+	t.committed = nil
+	if t.audit.hashAlg == AlgNull {
+		t.audit.hashAlg = AlgSHA256
 	}
 }
 
